@@ -59,10 +59,10 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Algoshred/vibe-plugin-tunnel.git"
+    "url": "git+https://github.com/BurdenOff/vibe-plugin-tunnel.git"
   },
   "bugs": {
-    "url": "https://github.com/Algoshred/vibe-plugin-tunnel/issues"
+    "url": "https://github.com/BurdenOff/vibe-plugin-tunnel/issues"
   },
   "homepage": "https://vibetunnels.com",
   "publishConfig": {
