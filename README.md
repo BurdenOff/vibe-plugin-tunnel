@@ -28,7 +28,23 @@ vibe tunnel providers
 
 # Set the default provider
 vibe tunnel providers set-default tunnel-vibetunnels
+
+# Open a tunnel to a local port and start it (prints the public URL)
+vibe tunnel create --port 3000
+vibe tunnel create --port 22 --protocol tcp --provider tunnel-cloudflare
+
+# Prepare one without starting it, then start or stop it by id
+vibe tunnel create --port 3000 --no-start
+vibe tunnel start <tunnelId>
+vibe tunnel stop <tunnelId>
 ```
+
+Every command talks to the agent of the current profile on the port it
+runs on. Pass `--agent-url http://localhost:<port>` (or set `AGENT_URL`)
+to pick another agent; `vibe list` shows which agents run and where. The
+commands sign in with the agent's API key from `AGENT_API_KEY`, else the
+key the agent keeps for the signed-in user, so run them on the agent's
+machine as the user who started it.
 
 ## Design
 

@@ -3,9 +3,6 @@
  * the local agent REST API rather than touching providers directly so the
  * same flow works whether the agent is in-process or on localhost.
  */
-import { existsSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-
 import type { HostServices } from "@vibecontrols/plugin-sdk/contract";
 
 import {
@@ -19,11 +16,42 @@ import {
   interactiveDetail,
   type TableRow,
 } from "./utils/interactive.js";
+import {
+  resolveAgentTarget,
+  tunnelRequest,
+  type TargetFlags,
+} from "./agent-client.js";
 
-const DEFAULT_AGENT_URL = "http://localhost:3005";
+const AGENT_URL_HELP =
+  "Agent to talk to (default: AGENT_URL, else the running agent of this profile, else http://localhost:3005)";
 
-function agentBaseUrl(): string {
-  return process.env.AGENT_BASE_URL ?? DEFAULT_AGENT_URL;
+/** Host services of the CLI that registered the commands. */
+let cliHost: HostServices | undefined;
+
+async function api<T>(
+  flags: TargetFlags,
+  method: "GET" | "POST" | "DELETE",
+  path: string,
+  body?: unknown,
+): Promise<T> {
+  const target = await resolveAgentTarget(flags, cliHost);
+  return tunnelRequest<T>(target, method, path, body);
+}
+
+function apiGet<T = unknown>(flags: TargetFlags, path: string): Promise<T> {
+  return api<T>(flags, "GET", path);
+}
+
+function apiPost<T = unknown>(
+  flags: TargetFlags,
+  path: string,
+  body?: unknown,
+): Promise<T> {
+  return api<T>(flags, "POST", path, body ?? {});
+}
+
+function apiDelete<T = unknown>(flags: TargetFlags, path: string): Promise<T> {
+  return api<T>(flags, "DELETE", path);
 }
 
 /** Redact obvious secret-shaped fields recursively for JSON output. */
@@ -43,79 +71,11 @@ function redactSecrets(value: unknown): unknown {
   return value;
 }
 
-/**
- * Resolve the agent's API key for outbound CLI calls. The auth plugin
- * requires it on every `/api/*` route. Resolution mirrors the agent's own
- * `getAgentApiKey()` so the CLI works whether the operator passed
- * AGENT_API_KEY/x-agent-api-key explicitly or relies on the persisted
- * key in `<agent-dir>/config.json` (set on first boot).
- */
-function authHeaders(): Record<string, string> {
-  const fromEnv = process.env.AGENT_API_KEY ?? process.env.X_AGENT_API_KEY;
-  if (fromEnv) return { "x-agent-api-key": fromEnv };
-  try {
-    // Best-effort: the agent persists `static-api-key` to its config.json.
-    const dir =
-      process.env.VIBECONTROLS_HOME ??
-      join(process.cwd(), ".boff", "vibecontrols");
-    const configPath = join(
-      resolve(dir),
-      "agents",
-      process.env.VIBECONTROLS_PROFILE ?? "default",
-      "config.json",
-    );
-    if (existsSync(configPath)) {
-      const cfg = JSON.parse(readFileSync(configPath, "utf-8")) as {
-        "static-api-key"?: string;
-      };
-      if (cfg["static-api-key"])
-        return { "x-agent-api-key": cfg["static-api-key"] };
-    }
-  } catch {
-    // Fall through — caller will surface the 401 as a clear error.
-  }
-  return {};
-}
-
-async function apiGet<T = unknown>(path: string): Promise<T> {
-  const res = await fetch(`${agentBaseUrl()}/api/tunnels${path}`, {
-    headers: authHeaders(),
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`GET ${path} failed (${res.status}): ${text}`);
-  }
-  return (await res.json()) as T;
-}
-
-async function apiPost<T = unknown>(path: string, body?: unknown): Promise<T> {
-  const res = await fetch(`${agentBaseUrl()}/api/tunnels${path}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", ...authHeaders() },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`POST ${path} failed (${res.status}): ${text}`);
-  }
-  return (await res.json()) as T;
-}
-
-async function apiDelete<T = unknown>(path: string): Promise<T> {
-  const res = await fetch(`${agentBaseUrl()}/api/tunnels${path}`, {
-    method: "DELETE",
-    headers: authHeaders(),
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`DELETE ${path} failed (${res.status}): ${text}`);
-  }
-  return (await res.json()) as T;
-}
-
-interface CommonFlags extends OutputFlags {
+interface CommonFlags extends OutputFlags, TargetFlags {
   provider?: string;
 }
+
+type TargetOutputFlags = OutputFlags & TargetFlags;
 
 interface TunnelRow {
   id?: string | number;
@@ -162,6 +122,53 @@ interface CommanderLike {
   action<H extends (...args: never[]) => unknown>(handler: H): CommanderLike;
 }
 
+interface CreateFlags extends CommonFlags {
+  port?: string;
+  protocol?: string;
+  host?: string;
+  subdomain?: string;
+  /** false with --no-start. */
+  start?: boolean;
+}
+
+interface IssuedSession {
+  tunnelId: string;
+  provider: string;
+}
+
+const PROTOCOLS = ["http", "https", "tcp", "udp"] as const;
+type Protocol = (typeof PROTOCOLS)[number];
+
+/** The body of POST /issue-session for `vibe tunnel create`, validated. */
+export function parseCreateRequest(opts: CreateFlags): {
+  protocol: Protocol;
+  localPort: number;
+  localHost?: string;
+  provider?: string;
+  subdomain?: string;
+} {
+  const port = Number(opts.port);
+  if (!opts.port || !Number.isInteger(port) || port < 1 || port > 65_535) {
+    throw new Error(
+      "Pass the local port to expose with --port <1-65535>, for example: vibe tunnel create --port 3000",
+    );
+  }
+  const requested = (opts.protocol ?? "http").toLowerCase();
+  const protocol = PROTOCOLS.find((p) => p === requested);
+  if (!protocol) {
+    throw new Error(
+      `--protocol must be one of ${PROTOCOLS.join(", ")} (got '${opts.protocol}').`,
+    );
+  }
+  return {
+    protocol,
+    localPort: port,
+    ...(opts.host ? { localHost: opts.host } : {}),
+    ...(opts.provider ? { provider: opts.provider } : {}),
+    ...(opts.subdomain ? { subdomain: opts.subdomain } : {}),
+  };
+}
+
 function tunnelDetail(t: TunnelRow): string {
   const lines = [
     `id:        ${t.id ?? "-"}`,
@@ -179,8 +186,9 @@ function tunnelDetail(t: TunnelRow): string {
 
 export function registerTunnelCommands(
   program: CommanderLike,
-  _hostServices: HostServices,
+  hostServices: HostServices,
 ): void {
+  cliHost = hostServices;
   const cmd = program
     .command("tunnel")
     .description("Manage tunnels across providers");
@@ -191,13 +199,14 @@ export function registerTunnelCommands(
     .option("--provider <name>", "Limit to a specific provider")
     .option("--json", "Emit JSON")
     .option("--plain", "Force plain text output")
+    .option("--agent-url <url>", AGENT_URL_HELP)
     .action(async (opts: CommonFlags) => {
       const qs = opts.provider
         ? `?provider=${encodeURIComponent(opts.provider)}`
         : "";
       await runMultimode<{ tunnels: TunnelRow[] }>({
         mode: pickOutputMode(opts),
-        fetchData: () => apiGet<{ tunnels: TunnelRow[] }>(`/${qs}`),
+        fetchData: () => apiGet<{ tunnels: TunnelRow[] }>(opts, `/${qs}`),
         plain: (result) => {
           if (result.tunnels.length === 0) {
             console.log("No tunnels.");
@@ -230,18 +239,78 @@ export function registerTunnelCommands(
     });
 
   cmd
+    .command("create")
+    .description(
+      "Open a tunnel to a local port and start it (example: vibe tunnel create --port 3000)",
+    )
+    .option("--port <port>", "Local port to expose (required)")
+    .option("--protocol <protocol>", "http, https, tcp or udp (default: http)")
+    .option("--host <host>", "Local host to expose (default: localhost)")
+    .option(
+      "--provider <name>",
+      "Tunnel provider (default: the default provider)",
+    )
+    .option(
+      "--subdomain <name>",
+      "Requested subdomain, where the provider supports it",
+    )
+    .option(
+      "--no-start",
+      "Only prepare the tunnel; start it later with `vibe tunnel start <id>`",
+    )
+    .option("--json", "Emit JSON")
+    .option("--plain", "Force plain text output")
+    .option("--agent-url <url>", AGENT_URL_HELP)
+    .action(async (opts: CreateFlags) => {
+      const request = parseCreateRequest(opts);
+      const session = await apiPost<IssuedSession>(
+        opts,
+        "/issue-session",
+        request,
+      );
+      const started =
+        opts.start === false
+          ? null
+          : await apiPost<TunnelRow>(opts, `/${session.tunnelId}/start`, {
+              provider: session.provider,
+            });
+      if (
+        maybePrintJson(opts, {
+          ok: true,
+          action: "create",
+          tunnelId: session.tunnelId,
+          provider: session.provider,
+          started: started !== null,
+          tunnel: started ? redactSecrets(started) : null,
+        })
+      )
+        return;
+      console.log(`Tunnel ${session.tunnelId} (${session.provider})`);
+      if (started) {
+        console.log(
+          started.url
+            ? `Public URL: ${started.url}`
+            : `Status: ${started.status ?? "starting"} (check with: vibe tunnel get ${session.tunnelId})`,
+        );
+      } else {
+        console.log(`Start it with: vibe tunnel start ${session.tunnelId}`);
+      }
+    });
+
+  cmd
     .command("get <tunnelId>")
     .description("Get tunnel status")
     .option("--provider <name>")
     .option("--json", "Emit JSON")
     .option("--plain", "Force plain text output")
+    .option("--agent-url <url>", AGENT_URL_HELP)
     .action(async (tunnelId: string, opts: CommonFlags) => {
       const qs = opts.provider
         ? `?provider=${encodeURIComponent(opts.provider)}`
         : "";
       await runMultimode<TunnelRow>({
         mode: pickOutputMode(opts),
-        fetchData: () => apiGet<TunnelRow>(`/${tunnelId}${qs}`),
+        fetchData: () => apiGet<TunnelRow>(opts, `/${tunnelId}${qs}`),
         plain: (result) => {
           console.log(JSON.stringify(result, null, 2));
         },
@@ -261,8 +330,9 @@ export function registerTunnelCommands(
     .option("--provider <name>")
     .option("--json", "Emit JSON")
     .option("--plain", "Force plain text output")
+    .option("--agent-url <url>", AGENT_URL_HELP)
     .action(async (tunnelId: string, opts: CommonFlags) => {
-      const result = await apiPost(`/${tunnelId}/start`, {
+      const result = await apiPost(opts, `/${tunnelId}/start`, {
         provider: opts.provider,
       });
       if (
@@ -283,8 +353,9 @@ export function registerTunnelCommands(
     .option("--provider <name>")
     .option("--json", "Emit JSON")
     .option("--plain", "Force plain text output")
+    .option("--agent-url <url>", AGENT_URL_HELP)
     .action(async (tunnelId: string, opts: CommonFlags) => {
-      const result = await apiPost(`/${tunnelId}/stop`, {
+      const result = await apiPost(opts, `/${tunnelId}/stop`, {
         provider: opts.provider,
       });
       if (
@@ -305,11 +376,12 @@ export function registerTunnelCommands(
     .option("--provider <name>")
     .option("--json", "Emit JSON")
     .option("--plain", "Force plain text output")
+    .option("--agent-url <url>", AGENT_URL_HELP)
     .action(async (tunnelId: string, opts: CommonFlags) => {
       const qs = opts.provider
         ? `?provider=${encodeURIComponent(opts.provider)}`
         : "";
-      const result = await apiDelete(`/${tunnelId}${qs}`);
+      const result = await apiDelete(opts, `/${tunnelId}${qs}`);
       if (
         maybePrintJson(opts, {
           ok: true,
@@ -328,13 +400,14 @@ export function registerTunnelCommands(
     .option("--provider <name>")
     .option("--json", "Emit JSON")
     .option("--plain", "Force plain text output")
+    .option("--agent-url <url>", AGENT_URL_HELP)
     .action(async (tunnelId: string, opts: CommonFlags) => {
       const qs = opts.provider
         ? `?provider=${encodeURIComponent(opts.provider)}`
         : "";
       await runMultimode<unknown>({
         mode: pickOutputMode(opts),
-        fetchData: () => apiGet(`/${tunnelId}/sessions${qs}`),
+        fetchData: () => apiGet(opts, `/${tunnelId}/sessions${qs}`),
         plain: (result) => {
           console.log(JSON.stringify(result, null, 2));
         },
@@ -377,10 +450,11 @@ export function registerTunnelCommands(
     .description("Manager + per-provider health summary")
     .option("--json", "Emit JSON")
     .option("--plain", "Force plain text output")
-    .action(async (opts: OutputFlags) => {
+    .option("--agent-url <url>", AGENT_URL_HELP)
+    .action(async (opts: TargetOutputFlags) => {
       await runMultimode<unknown>({
         mode: pickOutputMode(opts),
-        fetchData: () => apiGet(`/health`),
+        fetchData: () => apiGet(opts, `/health`),
         plain: (result) => {
           console.log(JSON.stringify(result, null, 2));
         },
@@ -403,10 +477,12 @@ export function registerTunnelCommands(
     .description("List registered tunnel providers and capabilities")
     .option("--json", "Emit JSON")
     .option("--plain", "Force plain text output")
-    .action(async (opts: OutputFlags) => {
+    .option("--agent-url <url>", AGENT_URL_HELP)
+    .action(async (opts: TargetOutputFlags) => {
       await runMultimode<{ providers: ProviderRow[] }>({
         mode: pickOutputMode(opts),
-        fetchData: () => apiGet<{ providers: ProviderRow[] }>(`/providers`),
+        fetchData: () =>
+          apiGet<{ providers: ProviderRow[] }>(opts, `/providers`),
         plain: (result) => {
           for (const p of result.providers) {
             const star = p.isDefault ? "* " : "  ";
@@ -442,8 +518,9 @@ export function registerTunnelCommands(
     .description("Set the default tunnel provider")
     .option("--json", "Emit JSON")
     .option("--plain", "Force plain text output")
-    .action(async (name: string, opts: OutputFlags) => {
-      const result = await apiPost(`/default`, { provider: name });
+    .option("--agent-url <url>", AGENT_URL_HELP)
+    .action(async (name: string, opts: TargetOutputFlags) => {
+      const result = await apiPost(opts, `/default`, { provider: name });
       if (
         maybePrintJson(opts, {
           ok: true,
@@ -465,8 +542,9 @@ export function registerTunnelCommands(
     .option("--provider <name>")
     .option("--json", "Emit JSON")
     .option("--plain", "Force plain text output")
+    .option("--agent-url <url>", AGENT_URL_HELP)
     .action(async (tunnelId: string, domain: string, opts: CommonFlags) => {
-      const result = await apiPost(`/${tunnelId}/domains`, {
+      const result = await apiPost(opts, `/${tunnelId}/domains`, {
         domain,
         provider: opts.provider,
       });
@@ -488,11 +566,13 @@ export function registerTunnelCommands(
     .option("--provider <name>")
     .option("--json", "Emit JSON")
     .option("--plain", "Force plain text output")
+    .option("--agent-url <url>", AGENT_URL_HELP)
     .action(async (tunnelId: string, domain: string, opts: CommonFlags) => {
       const qs = opts.provider
         ? `?provider=${encodeURIComponent(opts.provider)}`
         : "";
       const result = await apiDelete(
+        opts,
         `/${tunnelId}/domains/${encodeURIComponent(domain)}${qs}`,
       );
       if (
@@ -513,11 +593,12 @@ export function registerTunnelCommands(
     .description("Diagnose tunnel providers")
     .option("--json", "Emit JSON")
     .option("--plain", "Force plain text output")
-    .action(async (opts: OutputFlags) => {
+    .option("--agent-url <url>", AGENT_URL_HELP)
+    .action(async (opts: TargetOutputFlags) => {
       try {
         await runMultimode<HealthShape>({
           mode: pickOutputMode(opts),
-          fetchData: () => apiGet<HealthShape>(`/health`),
+          fetchData: () => apiGet<HealthShape>(opts, `/health`),
           plain: (health) => {
             console.log(`manager: ${health.manager}`);
             for (const p of health.providers) {
