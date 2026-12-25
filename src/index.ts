@@ -150,6 +150,9 @@ export function callAgent(
 /** What the agent's `/agent/tunnel` route answers. */
 export interface AgentTunnelAnswer {
   tunnelUrl?: string | null;
+  /** Older agents named the address `publicUrl` or `url`. */
+  publicUrl?: string | null;
+  url?: string | null;
   status?: string;
   provider?: string;
   message?: string;
@@ -166,6 +169,14 @@ export interface TunnelDoctorLine {
   hint?: string;
 }
 
+/** The tunnel address in an agent answer, whatever the agent version named it. */
+export function agentTunnelUrl(t: AgentTunnelAnswer): string | null {
+  for (const v of [t.tunnelUrl, t.publicUrl, t.url]) {
+    if (typeof v === "string" && v) return v;
+  }
+  return null;
+}
+
 /**
  * Grade the agent's tunnel answer for `vibe doctor`. A running tunnel is
  * answered as `{ tunnelUrl }` without a status, which this check used to
@@ -175,8 +186,7 @@ export interface TunnelDoctorLine {
  */
 export function tunnelDoctorResult(t: AgentTunnelAnswer): TunnelDoctorLine {
   const name = "Tunnel state";
-  const url =
-    typeof t.tunnelUrl === "string" && t.tunnelUrl ? t.tunnelUrl : null;
+  const url = agentTunnelUrl(t);
   if (t.status === "failed") {
     return {
       name,
@@ -239,15 +249,10 @@ function registerCliContributors(hostServices: HostServices): void {
       try {
         const res = await callAgent(ctx, tunnelPath(ctx));
         if (!res.ok) return null;
-        const t = (await res.json()) as {
-          tunnelUrl?: string;
-          publicUrl?: string;
-          url?: string;
-          status?: string;
-        };
+        const t = (await res.json()) as AgentTunnelAnswer;
         const status = t.status ?? "unknown";
         if (status === "stopping") return "\x1b[33mstopping...\x1b[39m";
-        const url = t.tunnelUrl ?? t.publicUrl ?? t.url;
+        const url = agentTunnelUrl(t);
         if (url) return `\x1b[32m${url}\x1b[39m`;
         if (status === "active" || status === "running")
           return "\x1b[33mstarting...\x1b[39m";

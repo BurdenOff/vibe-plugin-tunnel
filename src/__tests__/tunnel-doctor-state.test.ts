@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from "bun:test";
 
-import { tunnelDoctorResult } from "../index.js";
+import { agentTunnelUrl, tunnelDoctorResult } from "../index.js";
 
 describe("tunnelDoctorResult", () => {
   it("reports a running tunnel from the bare { tunnelUrl } answer", () => {
@@ -68,5 +68,18 @@ describe("tunnelDoctorResult", () => {
     const r = tunnelDoctorResult({ status: "error" });
     expect(r.ok).toBe(false);
     expect(r.hint).toContain("vibe kill --all");
+  });
+
+  it("reads the address under the older field names too", () => {
+    expect(agentTunnelUrl({ publicUrl: "https://p.trycloudflare.com" })).toBe(
+      "https://p.trycloudflare.com",
+    );
+    expect(agentTunnelUrl({ tunnelUrl: null, url: "https://u.example" })).toBe(
+      "https://u.example",
+    );
+    expect(agentTunnelUrl({ tunnelUrl: "" })).toBeNull();
+    expect(tunnelDoctorResult({ url: "https://u.example" }).message).toBe(
+      "tunnel alive → https://u.example",
+    );
   });
 });
