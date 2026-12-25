@@ -46,6 +46,12 @@ commands sign in with the agent's API key from `AGENT_API_KEY`, else the
 key the agent keeps for the signed-in user, so run them on the agent's
 machine as the user who started it.
 
+The local key is only sent to an agent on this machine (`localhost`,
+`127.0.0.1`, `::1`). For an `--agent-url` on another host the commands send
+no key unless you set both `AGENT_API_KEY` and
+`VIBECONTROLS_SEND_API_KEY_TO_REMOTE=1`; with `AGENT_API_KEY` alone they stop
+and tell you so.
+
 ## Design
 
 The manager does not implement the `TunnelProvider` interface itself. It

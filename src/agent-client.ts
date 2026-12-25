@@ -76,17 +76,51 @@ function legacyConfigKey(
   }
 }
 
+const LOCAL_AGENT_HOSTS = new Set(["localhost", "127.0.0.1", "0.0.0.0", "::1"]);
+
 /**
- * The agent API key: the environment, else the one the agent CLI hands to
- * plugin commands, else a legacy `config.json`.
+ * True when the URL points at this machine. Only then may the commands attach
+ * the local agent's key on their own, like the agent CLI (`isLocalAgentUrl`
+ * in vibecontrols-agent src/cli/utils/api-client.ts).
+ */
+export function isLocalAgentUrl(agentUrl: string): boolean {
+  try {
+    const hostname = new URL(agentUrl).hostname
+      .toLowerCase()
+      .replace(/^\[|\]$/g, "");
+    return LOCAL_AGENT_HOSTS.has(hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The agent API key for `baseUrl`.
+ *
+ * For an agent on this machine: the environment, else the key the agent CLI
+ * hands to plugin commands, else a legacy `config.json`.
+ *
+ * For a remote URL the local agent's key is never sent. AGENT_API_KEY is sent
+ * only when VIBECONTROLS_SEND_API_KEY_TO_REMOTE=1 says the target is trusted;
+ * otherwise the command stops and says which variables to set.
  */
 export async function resolveApiKey(
   host: Pick<HostServices, "getConfig"> | undefined,
   profile: string,
   env: Record<string, string | undefined> = process.env,
+  baseUrl: string = DEFAULT_AGENT_URL,
 ): Promise<string | undefined> {
+  const local = isLocalAgentUrl(baseUrl);
   const fromEnv = env.AGENT_API_KEY ?? env.X_AGENT_API_KEY;
-  if (fromEnv) return fromEnv;
+  if (fromEnv) {
+    if (local || env.VIBECONTROLS_SEND_API_KEY_TO_REMOTE === "1") {
+      return fromEnv;
+    }
+    throw new Error(
+      `Refusing to send AGENT_API_KEY to ${baseUrl}, which is not this machine. Set VIBECONTROLS_SEND_API_KEY_TO_REMOTE=1 only if you trust that agent, or unset AGENT_API_KEY.`,
+    );
+  }
+  if (!local) return undefined;
   try {
     const fromHost = await host?.getConfig?.(AGENT_API_KEY_CONFIG);
     if (fromHost) return fromHost;
@@ -102,9 +136,10 @@ export async function resolveAgentTarget(
   env: Record<string, string | undefined> = process.env,
 ): Promise<AgentTarget> {
   const profile = resolveProfile(env);
-  const key = await resolveApiKey(host, profile, env);
+  const baseUrl = resolveAgentBaseUrl(flags, host, env);
+  const key = await resolveApiKey(host, profile, env, baseUrl);
   return {
-    baseUrl: resolveAgentBaseUrl(flags, host, env),
+    baseUrl,
     profile,
     headers: key ? { "x-agent-api-key": key } : {},
   };

@@ -7,6 +7,7 @@ import type { HostServices } from "@vibecontrols/plugin-sdk/contract";
 
 import {
   DEFAULT_AGENT_URL,
+  isLocalAgentUrl,
   resolveAgentBaseUrl,
   resolveAgentTarget,
   resolveApiKey,
@@ -101,6 +102,66 @@ describe("resolveApiKey", () => {
         { VIBECONTROLS_HOME: home },
       ),
     ).toBeUndefined();
+  });
+});
+
+describe("remote agent URLs", () => {
+  it("knows which URLs are this machine", () => {
+    expect(isLocalAgentUrl("http://localhost:3005")).toBe(true);
+    expect(isLocalAgentUrl("http://127.0.0.1:3205")).toBe(true);
+    expect(isLocalAgentUrl("http://[::1]:3005")).toBe(true);
+    expect(isLocalAgentUrl("https://agent.example.com")).toBe(false);
+    expect(isLocalAgentUrl("http://localhost.example.com")).toBe(false);
+    expect(isLocalAgentUrl("not a url")).toBe(false);
+  });
+
+  it("never sends the host's or config.json key to a remote agent", async () => {
+    const home = mkdtempSync(join(tmpdir(), "tunnel-remote-"));
+    try {
+      mkdirSync(join(home, "agents", "default"), { recursive: true });
+      writeFileSync(
+        join(home, "agents", "default", "config.json"),
+        JSON.stringify({ "static-api-key": "from-file" }),
+      );
+      const viaFlag = await resolveAgentTarget(
+        { agentUrl: "https://other.example.com" },
+        host("http://localhost:3205", "local-key"),
+        { VIBECONTROLS_HOME: home },
+      );
+      expect(viaFlag.baseUrl).toBe("https://other.example.com");
+      expect(viaFlag.headers).toEqual({});
+      const viaEnv = await resolveAgentTarget(
+        {},
+        host(undefined, "local-key"),
+        {
+          AGENT_BASE_URL: "https://other.example.com",
+          VIBECONTROLS_HOME: home,
+        },
+      );
+      expect(viaEnv.headers).toEqual({});
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("sends AGENT_API_KEY to a remote agent only when told to", async () => {
+    await expect(
+      resolveAgentTarget({ agentUrl: "https://other.example.com" }, undefined, {
+        AGENT_API_KEY: "env-key",
+      }),
+    ).rejects.toThrow("VIBECONTROLS_SEND_API_KEY_TO_REMOTE=1");
+    const trusted = await resolveAgentTarget(
+      { agentUrl: "https://other.example.com" },
+      undefined,
+      { AGENT_API_KEY: "env-key", VIBECONTROLS_SEND_API_KEY_TO_REMOTE: "1" },
+    );
+    expect(trusted.headers).toEqual({ "x-agent-api-key": "env-key" });
+    const local = await resolveAgentTarget(
+      { agentUrl: "http://127.0.0.1:3300" },
+      undefined,
+      { AGENT_API_KEY: "env-key" },
+    );
+    expect(local.headers).toEqual({ "x-agent-api-key": "env-key" });
   });
 });
 
