@@ -46,7 +46,11 @@ const TUNNEL_PROVIDERS: ReadonlyArray<MetaProviderRef> = [
 import { registerTunnelCommands } from "./commands.js";
 import { TunnelManager } from "./manager.js";
 import { createTunnelManagerRoutes } from "./routes.js";
-import type { TunnelDoctorCheck, TunnelStatusSection } from "./types.js";
+import type {
+  CliContributorContext,
+  TunnelDoctorCheck,
+  TunnelStatusSection,
+} from "./types.js";
 
 const PLUGIN_NAME = "tunnel";
 function readPackageVersion(): string {
@@ -124,6 +128,24 @@ export const createPlugin: VibePluginFactory = (
   };
 };
 
+/**
+ * Call the agent's API from a CLI contributor: through `agentFetch` when the
+ * agent provides it (it carries the agent key), else a plain request as
+ * before. Without the key the agent answers 401 (BOFF-33912).
+ */
+export function callAgent(
+  ctx: CliContributorContext | undefined,
+  path: string,
+): Promise<Response> {
+  if (ctx?.agentFetch) return ctx.agentFetch(path);
+  const base = (
+    ctx?.agentUrl ??
+    process.env.AGENT_URL ??
+    "http://localhost:3005"
+  ).replace(/\/+$/, "");
+  return fetch(`${base}${path}`);
+}
+
 function registerCliContributors(hostServices: HostServices): void {
   const providers = new ProviderRegistry(hostServices);
 
@@ -131,17 +153,18 @@ function registerCliContributors(hostServices: HostServices): void {
   // endpoint is profile-scoped. Resolve the running profile the same way
   // path-utils.ts does so this contributor addresses the canonical URL
   // (the bare path returns HTTP 410).
-  const tunnelPath = (): string => {
-    const profile = process.env.VIBECONTROLS_PROFILE || "default";
+  const tunnelPath = (ctx?: CliContributorContext): string => {
+    const profile =
+      ctx?.profile || process.env.VIBECONTROLS_PROFILE || "default";
     return `/api/profiles/${encodeURIComponent(profile)}/agent/tunnel`;
   };
 
   const statusSection: TunnelStatusSection = {
     source: "tunnel",
     title: "Tunnel",
-    render: async ({ agentUrl }) => {
+    render: async (ctx) => {
       try {
-        const res = await fetch(`${agentUrl}${tunnelPath()}`);
+        const res = await callAgent(ctx, tunnelPath(ctx));
         if (!res.ok) return null;
         const t = (await res.json()) as {
           tunnelUrl?: string;
@@ -160,9 +183,9 @@ function registerCliContributors(hostServices: HostServices): void {
         return null;
       }
     },
-    json: async ({ agentUrl }) => {
+    json: async (ctx) => {
       try {
-        const res = await fetch(`${agentUrl}${tunnelPath()}`);
+        const res = await callAgent(ctx, tunnelPath(ctx));
         if (!res.ok) return null;
         return await res.json();
       } catch {
@@ -174,16 +197,12 @@ function registerCliContributors(hostServices: HostServices): void {
 
   const doctorCheck: TunnelDoctorCheck = {
     source: "tunnel",
-    run: async () => {
+    run: async (ctx) => {
       // The plugin reads its own state via the agent API rather than
       // touching the agent's filesystem directly. Falls through silently
       // when the route isn't reachable yet.
       try {
-        const port = (process.env.AGENT_URL ?? "http://localhost:3005").replace(
-          /\/+$/,
-          "",
-        );
-        const res = await fetch(`${port}${tunnelPath()}`);
+        const res = await callAgent(ctx, tunnelPath(ctx));
         if (!res.ok) return [];
         const t = (await res.json()) as {
           status?: string;
