@@ -119,11 +119,6 @@ export interface TunnelServiceRegistry {
 }
 
 /**
- * Status / doctor contributor entry shapes — duck-typed against the
- * agent's `CliContributorRegistry`. Used as the strongly-typed inputs to
- * `ProviderRegistry.withCliContribution`.
- */
-/**
  * What the agent passes to status sections and doctor checks. Agents from
  * 2026.1225 add `profile` and `agentFetch`, a fetch that carries the agent
  * API key and uses the profile path; older agents pass only `agentUrl`.
@@ -134,6 +129,11 @@ export interface CliContributorContext {
   agentFetch?: (path: string, init?: RequestInit) => Promise<Response>;
 }
 
+/**
+ * Status / doctor contributor entry shapes — duck-typed against the
+ * agent's `CliContributorRegistry`. Used as the strongly-typed inputs to
+ * `ProviderRegistry.withCliContribution`.
+ */
 export interface TunnelStatusSection {
   source: string;
   title: string;

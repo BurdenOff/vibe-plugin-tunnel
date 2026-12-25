@@ -136,14 +136,15 @@ export const createPlugin: VibePluginFactory = (
 export function callAgent(
   ctx: CliContributorContext | undefined,
   path: string,
+  init?: RequestInit,
 ): Promise<Response> {
-  if (ctx?.agentFetch) return ctx.agentFetch(path);
+  if (ctx?.agentFetch) return ctx.agentFetch(path, init);
   const base = (
     ctx?.agentUrl ??
     process.env.AGENT_URL ??
     "http://localhost:3005"
   ).replace(/\/+$/, "");
-  return fetch(`${base}${path}`);
+  return fetch(`${base}${path}`, init);
 }
 
 function registerCliContributors(hostServices: HostServices): void {
