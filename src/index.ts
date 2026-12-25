@@ -147,6 +147,88 @@ export function callAgent(
   return fetch(`${base}${path}`, init);
 }
 
+/** What the agent's `/agent/tunnel` route answers. */
+export interface AgentTunnelAnswer {
+  tunnelUrl?: string | null;
+  /** Older agents named the address `publicUrl` or `url`. */
+  publicUrl?: string | null;
+  url?: string | null;
+  status?: string;
+  provider?: string;
+  message?: string;
+  hint?: string;
+  pid?: number;
+}
+
+/** One `vibe doctor` line for the agent tunnel. */
+export interface TunnelDoctorLine {
+  name: string;
+  ok: boolean;
+  grade?: "warn";
+  message: string;
+  hint?: string;
+}
+
+/** The tunnel address in an agent answer, whatever the agent version named it. */
+export function agentTunnelUrl(t: AgentTunnelAnswer): string | null {
+  for (const v of [t.tunnelUrl, t.publicUrl, t.url]) {
+    if (typeof v === "string" && v) return v;
+  }
+  return null;
+}
+
+/**
+ * Grade the agent's tunnel answer for `vibe doctor`. A running tunnel is
+ * answered as `{ tunnelUrl }` without a status, which this check used to
+ * report as "no tunnel currently running" on an agent with a live tunnel
+ * (Linux retest of agent 2026.1225.3, BOFF-33912). A failed tunnel carries
+ * the agent's cause and next step, which are passed through.
+ */
+export function tunnelDoctorResult(t: AgentTunnelAnswer): TunnelDoctorLine {
+  const name = "Tunnel state";
+  const url = agentTunnelUrl(t);
+  if (t.status === "failed") {
+    return {
+      name,
+      ok: false,
+      grade: "warn",
+      message: `tunnel failed: ${t.message ?? "no cause reported"}`,
+      hint: t.hint ?? "Run `vibe restart`, then `vibe url`.",
+    };
+  }
+  if (t.status === "disabled") {
+    return {
+      name,
+      ok: true,
+      message: "tunnel turned off (AGENT_TUNNEL=false)",
+    };
+  }
+  if (url && (!t.status || t.status === "active" || t.status === "running")) {
+    return {
+      name,
+      ok: true,
+      message: `${t.provider ?? "tunnel"} alive → ${url}`,
+    };
+  }
+  if (!t.status || t.status === "stopped") {
+    return { name, ok: true, message: "no tunnel currently running" };
+  }
+  if (t.status === "active" || t.status === "running") {
+    return {
+      name,
+      ok: true,
+      message: `${t.provider ?? "tunnel"} starting, no address yet`,
+    };
+  }
+  return {
+    name,
+    ok: false,
+    grade: "warn",
+    message: `tunnel reports status=${t.status}`,
+    hint: "Run `vibe kill --all` to clean up.",
+  };
+}
+
 function registerCliContributors(hostServices: HostServices): void {
   const providers = new ProviderRegistry(hostServices);
 
@@ -167,18 +249,16 @@ function registerCliContributors(hostServices: HostServices): void {
       try {
         const res = await callAgent(ctx, tunnelPath(ctx));
         if (!res.ok) return null;
-        const t = (await res.json()) as {
-          tunnelUrl?: string;
-          publicUrl?: string;
-          url?: string;
-          status?: string;
-        };
+        const t = (await res.json()) as AgentTunnelAnswer;
         const status = t.status ?? "unknown";
         if (status === "stopping") return "\x1b[33mstopping...\x1b[39m";
-        const url = t.tunnelUrl ?? t.publicUrl ?? t.url;
+        const url = agentTunnelUrl(t);
         if (url) return `\x1b[32m${url}\x1b[39m`;
         if (status === "active" || status === "running")
           return "\x1b[33mstarting...\x1b[39m";
+        if (status === "failed")
+          return "\x1b[33mfailed (see `vibe url` for the cause)\x1b[39m";
+        if (status === "disabled") return "\x1b[2m(turned off)\x1b[22m";
         return "\x1b[2m(not running)\x1b[22m";
       } catch {
         return null;
@@ -205,39 +285,8 @@ function registerCliContributors(hostServices: HostServices): void {
       try {
         const res = await callAgent(ctx, tunnelPath(ctx));
         if (!res.ok) return [];
-        const t = (await res.json()) as {
-          status?: string;
-          provider?: string;
-          tunnelUrl?: string;
-          pid?: number;
-        };
-        if (!t.status || t.status === "stopped") {
-          return [
-            {
-              name: "Tunnel state",
-              ok: true,
-              message: "no tunnel currently running",
-            },
-          ];
-        }
-        if (t.status === "active" || t.status === "running") {
-          return [
-            {
-              name: "Tunnel state",
-              ok: true,
-              message: `${t.provider ?? "tunnel"} alive → ${t.tunnelUrl ?? "(no url)"}`,
-            },
-          ];
-        }
-        return [
-          {
-            name: "Tunnel state",
-            ok: false,
-            grade: "warn" as const,
-            message: `tunnel reports status=${t.status}`,
-            hint: "Run `vibe kill --all` to clean up.",
-          },
-        ];
+        const t = (await res.json()) as AgentTunnelAnswer;
+        return [tunnelDoctorResult(t)];
       } catch {
         return [];
       }
